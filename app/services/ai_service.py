@@ -19,11 +19,14 @@ def get_ai_evaluation(commit_data: dict, test_results: dict, security_results: d
     try:
         client = Groq(api_key=GROQ_API_KEY)
 
+        # Commit author/message are untrusted input and are deliberately
+        # not interpolated into the prompt: a crafted commit message must
+        # not be able to instruct the deciding model. Counts and scan
+        # results carry the signal; the rule-based path still scores
+        # message risk keywords deterministically.
         prompt = f"""Analyze the following release data and provide a release readiness assessment.
 
 Commit Data:
-- Author: {commit_data.get('author', 'Unknown')}
-- Message: {commit_data.get('message', '')}
 - Files Changed: {len(commit_data.get('files_changed', []))}
 - Lines Added: {commit_data.get('additions', 0)}
 - Lines Deleted: {commit_data.get('deletions', 0)}
@@ -40,7 +43,7 @@ Security Scan:
 - Medium Issues: {security_results.get('medium', 0)}
 - Low Issues: {security_results.get('low', 0)}
 
-You MUST respond with ONLY a valid JSON object (no extra text, no markdown, no code fences) with exactly these fields:
+Respond with a JSON object with exactly these fields:
 - "decision": one of "approve", "reject", or "hold"
 - "risk_score": a number from 0.0 to 1.0
 - "reasoning": a detailed explanation string
@@ -50,7 +53,7 @@ You MUST respond with ONLY a valid JSON object (no extra text, no markdown, no c
         response = client.chat.completions.create(
             model=GROQ_MODEL,
             messages=[
-                {"role": "system", "content": "You are a DevOps release assessment AI. You MUST return ONLY valid JSON with no additional text, no markdown formatting, and no code fences. Just the raw JSON object."},
+                {"role": "system", "content": "You are a DevOps release assessment AI."},
                 {"role": "user", "content": prompt},
             ],
             temperature=0,

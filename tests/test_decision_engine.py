@@ -155,3 +155,58 @@ def test_decision_history_grows_and_stats_update():
     stats = decision_engine.get_dashboard_stats()
     assert stats["total_analyses"] == 2
     assert stats["approved"] == 2
+
+
+def _run_pipeline(values):
+    with patch("app.services.decision_engine.get_latest_commit", return_value=values["get_latest_commit"]), \
+         patch("app.services.decision_engine.clone_repository", return_value=values["clone_repository"]), \
+         patch("app.services.decision_engine.cleanup_repository"), \
+         patch("app.services.decision_engine.run_tests", return_value=values["run_tests"]), \
+         patch("app.services.decision_engine.run_security_scan", return_value=values["run_security_scan"]), \
+         patch("app.services.decision_engine.get_ai_evaluation", return_value=values["get_ai_evaluation"]):
+        return decision_engine.analyze_release(repo="owner/repo", branch="main")
+
+
+def test_llm_approve_cannot_override_critical_security_issues():
+    values = _patched_pipeline(
+        get_ai_evaluation=_ai_json(decision="approve", risk_score=0.0),
+        run_security_scan=SecuritySummary(critical=2, high=0, medium=0, low=0,
+                                          issues=[], scanned_files=5, duration=1.0),
+    )
+    analysis = _run_pipeline(values)
+    assert analysis.decision.value == "reject"
+    assert analysis.risk_score >= 0.7
+    assert "Hard gate" in analysis.ai_reasoning
+
+
+def test_llm_approve_cannot_override_zero_tests():
+    values = _patched_pipeline(
+        get_ai_evaluation=_ai_json(decision="approve", risk_score=0.0),
+        run_tests=TestResult(passed=False, total_tests=0, passed_tests=0, failed_tests=0),
+    )
+    analysis = _run_pipeline(values)
+    assert analysis.decision.value == "hold"
+    assert analysis.risk_score >= 0.4
+
+
+def test_llm_approve_cannot_override_failing_tests():
+    values = _patched_pipeline(
+        get_ai_evaluation=_ai_json(decision="approve", risk_score=0.0),
+        run_tests=_tests(passed=False),
+    )
+    analysis = _run_pipeline(values)
+    assert analysis.decision.value == "hold"
+    assert analysis.risk_score >= 0.4
+
+
+def test_llm_approve_stands_when_no_hard_gate_trips():
+    analysis = _run_pipeline(_patched_pipeline())
+    assert analysis.decision.value == "approve"
+    assert analysis.risk_score == 0.1
+
+
+def test_llm_reject_is_not_softened_by_gates():
+    values = _patched_pipeline(get_ai_evaluation=_ai_json(decision="reject", risk_score=0.9))
+    analysis = _run_pipeline(values)
+    assert analysis.decision.value == "reject"
+    assert analysis.risk_score == 0.9

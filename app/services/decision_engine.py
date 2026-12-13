@@ -19,6 +19,59 @@ from app.config import GITHUB_REPO
 decision_history: list = []
 
 
+def _apply_hard_gates(decision_str, risk_score, reasoning, recommendations,
+                      test_results, security_results):
+    """Deterministic boundary gates applied after the LLM evaluation.
+
+    The same hard gates as the rule-based fallback in ai_service, enforced
+    on every path: critical security issues force reject, and zero or
+    failed tests force at least hold. The LLM keeps its reasoning and
+    recommendations, but it cannot approve past a hard gate -- including
+    when a crafted commit message or a confident model says otherwise.
+    Risk floors keep the stored score consistent with the verdict bucket
+    (reject >= 0.7, hold >= 0.4), matching the fallback thresholds.
+    """
+    recommendations = list(recommendations or [])
+    gate_notes = []
+
+    if security_results.critical > 0:
+        if decision_str != "reject":
+            gate_notes.append(
+                f"Hard gate: {security_results.critical} critical security "
+                "issue(s) force reject, overriding the model decision."
+            )
+        decision_str = "reject"
+        risk_score = max(risk_score, 0.7)
+        rec = "Fix all critical security vulnerabilities immediately"
+        if rec not in recommendations:
+            recommendations.append(rec)
+    elif test_results.total_tests == 0 or test_results.failed_tests > 0 \
+            or not test_results.passed:
+        if decision_str == "approve":
+            if test_results.total_tests == 0:
+                gate_notes.append(
+                    "Hard gate: no tests were executed, so the release is "
+                    "held instead of approved."
+                )
+                rec = ("No tests were executed for this release -- add test "
+                       "coverage before releasing")
+            else:
+                gate_notes.append(
+                    f"Hard gate: {test_results.failed_tests} failing test(s) "
+                    "mean the release is held instead of approved."
+                )
+                rec = f"Fix {test_results.failed_tests} failing tests before release"
+            decision_str = "hold"
+            if rec not in recommendations:
+                recommendations.append(rec)
+        if decision_str == "hold":
+            risk_score = max(risk_score, 0.4)
+
+    if gate_notes:
+        reasoning = (reasoning + " " if reasoning else "") + " ".join(gate_notes)
+    return decision_str, risk_score, reasoning, recommendations
+
+
 def analyze_release(repo: str = "", commit_id: str = "", branch: str = "main") -> ReleaseAnalysis:
     """Run full release analysis pipeline."""
     logger.info(f"Starting release analysis for repo: {repo or 'default'}, branch: {branch}")
@@ -85,6 +138,13 @@ def analyze_release(repo: str = "", commit_id: str = "", branch: str = "main") -
         recommendations = []
 
     risk_score = max(0.0, min(1.0, risk_score))
+
+    # Boundary gates: the LLM decision cannot override critical security
+    # issues or zero/failed tests, whatever it returned.
+    decision_str, risk_score, reasoning, recommendations = _apply_hard_gates(
+        decision_str, risk_score, reasoning, recommendations,
+        test_results, security_results,
+    )
 
     # Map to enum
     decision_map = {
