@@ -2,8 +2,6 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# git is required at runtime: the agent shallow-clones the analyzed repo
-# so it can run pytest/bandit against the ACTUAL code being reviewed.
 RUN apt-get update && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 

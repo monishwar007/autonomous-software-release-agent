@@ -1,122 +1,113 @@
+import json
 import subprocess
 import sys
-import json
-import random
-from app.utils.logger import logger
+import time
+from typing import Optional
+
+from app.config import settings
 from app.models import SecuritySummary
+from app.utils.logger import logger
+
+
+def extract_bandit_json(stdout: str) -> Optional[dict]:
+    """Decode Bandit's JSON object even if preceded by progress bars or '{...}' warnings."""
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        pos = stdout.find("{", idx)
+        if pos == -1:
+            return None
+        try:
+            obj, _ = decoder.raw_decode(stdout, pos)
+            if isinstance(obj, dict) and ("results" in obj or "metrics" in obj):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        idx = pos + 1
 
 
 def run_security_scan(target_dir: str = ".") -> SecuritySummary:
-    """Run Bandit security scan on the target directory."""
+    start = time.time()
     try:
-        import time
-        start_time = time.time()
-
-        # Invoke bandit as "python -m bandit" with the same interpreter
-        # running this app, rather than relying on a "bandit" executable
-        # being on PATH. A bare PATH lookup silently misses bandit whenever
-        # the host venv isn't activated (services, docker exec, cron, ...),
-        # which used to degrade every real scan to simulated results.
         result = subprocess.run(
             [sys.executable, "-m", "bandit", "-r", target_dir, "-f", "json"],
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=settings.scan_timeout_seconds,
         )
 
-        # Newer bandit versions print a progress bar ("Working... ━━━ 100%")
-        # to stdout BEFORE the actual JSON report. That extra line silently
-        # broke json.loads() every time, so raw_issues was always [] and
-        # scanned_files always fell back to the hardcoded "12" below --
-        # regardless of what was actually in the repo being scanned.
-        stdout = result.stdout
-        json_start = stdout.find("{")
-        json_text = stdout[json_start:] if json_start != -1 else stdout
+        if result.returncode != 0 and "no module named bandit" in (result.stderr or "").lower():
+            return SecuritySummary(
+                scanned_files=0,
+                duration=round(time.time() - start, 2),
+                scan_error="Bandit is not installed in the active Python environment.",
+            )
 
-        try:
-            output = json.loads(json_text)
-            raw_issues = output.get("results", [])
-            # bandit's per-file metrics live directly under "metrics", keyed
-            # by filename, plus one aggregate "_totals" key -- there is no
-            # "_summary" key (that was the bug: it silently returned {}
-            # every time, so scanned_files was always 0 or a hardcoded
-            # fallback regardless of the repo being scanned).
-            file_metrics = output.get("metrics", {})
-            scanned_files = max(len(file_metrics) - 1, 0) if file_metrics else 0
-        except (json.JSONDecodeError, TypeError):
-            logger.warning(f"Could not parse bandit JSON output for {target_dir}")
-            raw_issues = []
-            scanned_files = 0
+        output = extract_bandit_json(result.stdout or "")
+        if output is None:
+            return SecuritySummary(
+                scanned_files=0,
+                duration=round(time.time() - start, 2),
+                scan_error=f"Bandit produced unparseable output (exit code {result.returncode}).",
+            )
 
-        summary_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
-        parsed_issues = []
+        raw_issues = output.get("results", []) or []
+        metrics = output.get("metrics", {}) or {}
+        scanned_files = len([k for k in metrics.keys() if k != "_totals"]) if isinstance(metrics, dict) else 0
 
+        counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+        parsed = []
         for issue in raw_issues:
-            severity = issue.get("issue_severity", "").lower()
-            if severity in summary_counts:
-                summary_counts[severity] += 1
-            
-            parsed_issues.append({
+            sev = str(issue.get("issue_severity", "")).lower()
+            if sev in counts:
+                counts[sev] += 1
+            parsed.append({
                 "issue_text": issue.get("issue_text", ""),
-                "issue_severity": severity,
+                "issue_severity": sev,
                 "filename": issue.get("filename", ""),
                 "line_number": str(issue.get("line_number", "")),
                 "code": issue.get("code", ""),
-                "test_id": issue.get("test_id", "")
+                "test_id": issue.get("test_id", ""),
             })
 
         return SecuritySummary(
-            **summary_counts,
-            issues=parsed_issues,
-            scanned_files=scanned_files or len(set(i.get('filename') for i in raw_issues)),
-            duration=round(time.time() - start_time, 2)
+            **counts,
+            issues=parsed,
+            scanned_files=scanned_files or len({i.get("filename") for i in raw_issues if i.get("filename")}),
+            duration=round(time.time() - start, 2),
+        )
+    except subprocess.TimeoutExpired:
+        logger.error("Bandit scan timed out")
+        return SecuritySummary(
+            scanned_files=0,
+            duration=round(time.time() - start, 2),
+            scan_error=f"Security scan timed out after {settings.scan_timeout_seconds} seconds.",
+        )
+    except Exception as exc:
+        logger.error(f"Bandit scan error: {exc}")
+        return SecuritySummary(
+            scanned_files=0,
+            duration=round(time.time() - start, 2),
+            scan_error=f"Security scan failed: {exc}",
         )
 
-    except FileNotFoundError:
-        logger.warning("Bandit not found, returning simulated security scan")
-        return _get_simulated_scan()
-    except subprocess.TimeoutExpired:
-        logger.error("Security scan timed out")
-        return _get_simulated_scan()
-    except Exception as e:
-        logger.error(f"Security scan error: {e}")
-        return _get_simulated_scan()
 
-
-def _get_simulated_scan() -> SecuritySummary:
-    """Return simulated security scan results for demo purposes."""
-    sim_issues = [
-        {
-            "issue_text": "Possible hardcoded password found in configuration",
-            "issue_severity": "high",
-            "filename": "app/config.py",
-            "line_number": "42",
-            "code": "DB_PASSWORD = 'password123'  # nosec",
-            "test_id": "B105"
-        },
-        {
-            "issue_text": "Standard pseudo-random generators are not suitable for security/cryptographic purposes",
-            "issue_severity": "low",
-            "filename": "app/utils/helpers.py",
-            "line_number": "15",
-            "code": "import random",
-            "test_id": "B311"
-        },
-        {
-            "issue_text": "Using flask.run with debug=True is not recommended for production",
-            "issue_severity": "medium",
-            "filename": "app/main.py",
-            "line_number": "108",
-            "code": "app.run(debug=True)",
-            "test_id": "B201"
-        }
-    ]
+def get_demo_scan() -> SecuritySummary:
     return SecuritySummary(
         critical=0,
         high=1,
         medium=1,
         low=1,
-        issues=sim_issues,
-        scanned_files=47,
-        duration=3.2
+        issues=[
+            {
+                "issue_text": "Possible hardcoded password found in configuration",
+                "issue_severity": "high",
+                "filename": "app/config.py",
+                "line_number": "42",
+                "code": "DB_PASSWORD = 'password123'",
+                "test_id": "B105",
+            }
+        ],
+        scanned_files=24,
+        duration=1.4,
     )

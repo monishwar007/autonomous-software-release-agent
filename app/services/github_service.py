@@ -1,129 +1,236 @@
+import base64
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+from datetime import datetime, timezone
+from typing import Dict, Optional, Tuple
+
 import requests
-from app.config import GITHUB_TOKEN, GITHUB_REPO
+
+from app.config import settings
+from app.models import CommitData, PRContext
 from app.utils.logger import logger
-from app.models import CommitData
-from typing import Optional
+
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_REF_RE = re.compile(r"^[A-Za-z0-9_./@+-]+$")
 
 
-def _fetch_commit(target_repo: str, branch: str, headers: dict) -> Optional[CommitData]:
-    """Low-level helper: call the GitHub API once with the given headers."""
-    url = f"https://api.github.com/repos/{target_repo}/commits/{branch}"
-    response = requests.get(url, headers=headers, timeout=10)
-    response.raise_for_status()
-    data = response.json()
-
-    commit = data.get("commit", {})
-    files = data.get("files", [])
-
-    return CommitData(
-        commit_id=data.get("sha", "")[:8],
-        author=commit.get("author", {}).get("name", "Unknown"),
-        message=commit.get("message", ""),
-        timestamp=commit.get("author", {}).get("date", ""),
-        files_changed=[f.get("filename", "") for f in files],
-        additions=sum(f.get("additions", 0) for f in files),
-        deletions=sum(f.get("deletions", 0) for f in files),
-    )
+def normalize_repo(repo: str) -> Optional[str]:
+    """Normalize a GitHub URL or 'owner/repo' string into validated 'owner/repo'."""
+    if not repo or not isinstance(repo, str):
+        return None
+    cleaned = repo.strip()
+    for prefix in ("https://github.com/", "http://github.com/", "git@github.com:"):
+        if cleaned.lower().startswith(prefix):
+            cleaned = cleaned[len(prefix):]
+            break
+    cleaned = cleaned.rstrip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    if not _REPO_RE.match(cleaned) or ".." in cleaned:
+        return None
+    return cleaned
 
 
-def get_latest_commit(repo: str = "", branch: str = "main") -> Optional[CommitData]:
-    """Fetch the latest commit from a GitHub repository.
+def validate_git_ref(ref: str) -> Optional[str]:
+    """Validate branch name or commit SHA to block git option injection."""
+    if not ref or not isinstance(ref, str):
+        return None
+    cleaned = ref.strip()
+    if cleaned.startswith("-") or ".." in cleaned or not _REF_RE.match(cleaned):
+        return None
+    return cleaned
 
-    Behavior:
-    - If no repo is specified at all (pure demo mode), return mock data.
-    - If a repo IS specified, always try a real API call first. If a
-      configured GITHUB_TOKEN is invalid/expired (401/403), retry once
-      without auth (works fine for public repos) before giving up.
-    - Only fall back to mock data if the repo truly can't be reached, and
-      make that failure visible in the returned commit message instead of
-      silently pretending it was a real (and always-identical) commit.
-    """
-    target_repo = repo or GITHUB_REPO
+
+def _auth_headers(token: str) -> Dict[str, str]:
+    headers = {"Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"token {token}"
+    return headers
+
+
+def _github_get(url: str) -> dict:
+    """GET GitHub API with automatic unauthenticated retry on 401/403 for public repos."""
+    headers = _auth_headers(settings.github_token)
+    try:
+        resp = requests.get(url, headers=headers, timeout=10)
+        resp.raise_for_status()
+        return resp.json()
+    except requests.exceptions.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if settings.github_token and status in (401, 403):
+            logger.warning(f"GITHUB_TOKEN rejected ({status}) for {url}; retrying unauthenticated")
+            resp = requests.get(url, headers={"Accept": "application/vnd.github+json"}, timeout=10)
+            resp.raise_for_status()
+            return resp.json()
+        raise
+
+
+def get_commit_data(repo: str = "", branch: str = "main", commit_id: str = "") -> CommitData:
+    """Fetch commit metadata AND actual unified diff patches from GitHub."""
+    raw_repo = repo or settings.github_repo
+    if not raw_repo:
+        logger.warning("No GitHub repo configured; returning demo commit")
+        return get_demo_commit()
+
+    target_repo = normalize_repo(raw_repo)
     if not target_repo:
-        logger.warning("No GitHub repo configured, returning mock data (demo mode)")
-        return _get_mock_commit()
+        logger.warning(f"Invalid GitHub repository identifier: {raw_repo!r}")
+        return _unreachable_commit(raw_repo)
 
-    # Attempt 1: with configured token, if any
-    headers = {}
-    if GITHUB_TOKEN:
-        headers["Authorization"] = f"token {GITHUB_TOKEN}"
+    ref = validate_git_ref(commit_id) if commit_id else validate_git_ref(branch or "main")
+    if not ref:
+        logger.warning(f"Invalid git ref/branch: {(commit_id or branch)!r}")
+        return _unreachable_commit(target_repo)
 
     try:
-        return _fetch_commit(target_repo, branch, headers)
-    except requests.exceptions.HTTPError as e:
-        status = e.response.status_code if e.response is not None else None
-        if headers and status in (401, 403):
-            logger.warning(
-                f"GITHUB_TOKEN rejected ({status}) for {target_repo}, "
-                f"retrying unauthenticated (works for public repos)"
-            )
+        data = _github_get(f"https://api.github.com/repos/{target_repo}/commits/{ref}")
+        commit = data.get("commit", {})
+        files = data.get("files", []) or []
+        patches = {f.get("filename", ""): f.get("patch", "") for f in files if f.get("filename") and f.get("patch")}
+        return CommitData(
+            commit_id=data.get("sha", "")[:8],
+            author=(commit.get("author") or {}).get("name", "Unknown"),
+            message=commit.get("message", ""),
+            timestamp=(commit.get("author") or {}).get("date", ""),
+            files_changed=[f.get("filename", "") for f in files if f.get("filename")],
+            additions=sum(int(f.get("additions", 0) or 0) for f in files),
+            deletions=sum(int(f.get("deletions", 0) or 0) for f in files),
+            patches=patches,
+        )
+    except Exception as exc:
+        logger.error(f"GitHub commit fetch error for {target_repo}@{ref}: {exc}")
+        return _unreachable_commit(target_repo)
+
+
+def get_pr_data(repo: str, pr_number: int) -> Tuple[Optional[CommitData], Optional[PRContext]]:
+    """Fetch Pull Request metadata, actual file patches, draft status, and live CI check runs."""
+    target_repo = normalize_repo(repo)
+    if not target_repo or pr_number <= 0:
+        return None, None
+
+    try:
+        pr = _github_get(f"https://api.github.com/repos/{target_repo}/pulls/{pr_number}")
+        files = _github_get(f"https://api.github.com/repos/{target_repo}/pulls/{pr_number}/files")
+        head_sha = ((pr.get("head") or {}).get("sha") or "").strip()
+
+        ci_status = ""
+        ci_failed = 0
+        ci_pending = 0
+        if head_sha:
             try:
-                return _fetch_commit(target_repo, branch, headers={})
-            except Exception as e2:
-                logger.error(f"GitHub API error for {target_repo} (unauthenticated retry): {e2}")
-        else:
-            logger.error(f"GitHub API error for {target_repo}: {e}")
-    except Exception as e:
-        logger.error(f"GitHub API error for {target_repo}: {e}")
+                checks = _github_get(f"https://api.github.com/repos/{target_repo}/commits/{head_sha}/check-runs")
+                runs = checks.get("check_runs", []) or []
+                for run in runs:
+                    if run.get("status") != "completed":
+                        ci_pending += 1
+                    elif run.get("conclusion") not in ("success", "skipped", "neutral"):
+                        ci_failed += 1
+                if ci_failed > 0:
+                    ci_status = "failing"
+                elif ci_pending > 0:
+                    ci_status = "pending"
+                elif runs:
+                    ci_status = "passing"
+            except Exception as exc:
+                logger.warning(f"Could not fetch check-runs for {target_repo}#{pr_number}: {exc}")
 
-    return _get_unreachable_commit(target_repo)
+        patches = {f.get("filename", ""): f.get("patch", "") for f in files if f.get("filename") and f.get("patch")}
+        commit_data = CommitData(
+            commit_id=head_sha[:8] if head_sha else f"pr-{pr_number}",
+            author=((pr.get("user") or {}).get("login") or "Unknown"),
+            message=pr.get("title", ""),
+            timestamp=pr.get("updated_at") or pr.get("created_at") or datetime.now(timezone.utc).isoformat(),
+            files_changed=[f.get("filename", "") for f in files if f.get("filename")],
+            additions=sum(int(f.get("additions", 0) or 0) for f in files),
+            deletions=sum(int(f.get("deletions", 0) or 0) for f in files),
+            patches=patches,
+        )
+        pr_ctx = PRContext(
+            pr_number=pr_number,
+            title=pr.get("title", ""),
+            is_draft=bool(pr.get("draft", False)),
+            state=pr.get("state", ""),
+            ci_status=ci_status,
+            ci_failed_count=ci_failed,
+            ci_pending_count=ci_pending,
+        )
+        return commit_data, pr_ctx
+    except Exception as exc:
+        logger.error(f"GitHub PR fetch error for {target_repo}#{pr_number}: {exc}")
+        return None, None
 
 
-def clone_repository(repo: str, branch: str = "main") -> Optional[str]:
-    """Shallow-clone the target repo into a temp directory so tests/security
-    scans run against the ACTUAL analyzed repo instead of the agent's own
-    codebase. Returns the local path, or None if cloning wasn't possible.
+def clone_repository(repo: str, branch: str = "main", commit_id: str = "") -> Optional[str]:
+    """Shallow-clone a validated repo without ever placing credentials in the URL."""
+    target_repo = normalize_repo(repo)
+    if not target_repo:
+        logger.warning(f"Refusing to clone invalid repository: {repo!r}")
+        return None
 
-    Caller is responsible for calling cleanup_repository() when done.
-    """
-    if not repo:
+    safe_branch = validate_git_ref(branch or "main")
+    if not safe_branch:
+        logger.warning(f"Refusing to clone invalid branch: {branch!r}")
+        return None
+
+    safe_commit = validate_git_ref(commit_id) if commit_id else None
+    if commit_id and not safe_commit:
+        logger.warning(f"Refusing to clone invalid commit SHA: {commit_id!r}")
         return None
 
     if shutil.which("git") is None:
-        logger.warning("git executable not found, cannot clone repo for real analysis")
+        logger.warning("git executable not found")
         return None
 
-    tmp_dir = tempfile.mkdtemp(prefix="release_agent_")
+    repo_url = f"https://github.com/{target_repo}.git"
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
-    # Use token in the URL if available (needed for private repos); fall back
-    # to the plain public URL if that fails.
-    urls_to_try = []
-    if GITHUB_TOKEN:
-        urls_to_try.append(f"https://{GITHUB_TOKEN}@github.com/{repo}.git")
-    urls_to_try.append(f"https://github.com/{repo}.git")
+    attempts = []
+    if settings.github_token:
+        basic = base64.b64encode(f"x-access-token:{settings.github_token}".encode("utf-8")).decode("ascii")
+        attempts.append(["-c", f"http.extraHeader=AUTHORIZATION: basic {basic}"])
+    attempts.append([])
 
-    for url in urls_to_try:
+    for extra_args in attempts:
+        tmp_dir = tempfile.mkdtemp(prefix="release_agent_")
         try:
-            result = subprocess.run(
-                ["git", "clone", "--depth", "1", "--branch", branch, url, tmp_dir],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
+            cmd = ["git", *extra_args, "clone", "--depth", "1", "--branch", safe_branch, "--", repo_url, tmp_dir]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=env)
             if result.returncode == 0:
-                logger.info(f"Cloned {repo}@{branch} to {tmp_dir}")
+                if safe_commit:
+                    fetch_cmd = ["git", *extra_args, "-C", tmp_dir, "fetch", "--depth", "1", "origin", safe_commit]
+                    fetch = subprocess.run(fetch_cmd, capture_output=True, text=True, timeout=60, env=env)
+                    if fetch.returncode == 0:
+                        subprocess.run(
+                            ["git", "-C", tmp_dir, "checkout", "--quiet", "FETCH_HEAD"],
+                            capture_output=True, text=True, timeout=30, env=env,
+                        )
+                logger.info(f"Cloned {target_repo}@{safe_commit or safe_branch}")
                 return tmp_dir
-            logger.warning(f"git clone failed for {repo}@{branch}: {result.stderr.strip()[:300]}")
+
+            logger.warning(f"git clone failed for {target_repo}@{safe_branch}: {result.stderr.strip()[:300]}")
+            shutil.rmtree(tmp_dir, ignore_errors=True)
         except subprocess.TimeoutExpired:
-            logger.error(f"git clone timed out for {repo}")
+            logger.error(f"git clone timed out for {target_repo}")
+            shutil.rmtree(tmp_dir, ignore_errors=True)
             break
-        except Exception as e:
-            logger.error(f"git clone error for {repo}: {e}")
+        except Exception as exc:
+            logger.error(f"git clone error for {target_repo}: {exc}")
+            shutil.rmtree(tmp_dir, ignore_errors=True)
             break
 
-    # Clean up the empty/partial dir if clone never succeeded
-    shutil.rmtree(tmp_dir, ignore_errors=True)
     return None
 
 
 def cleanup_repository(path: Optional[str]) -> None:
-    """Remove a temp directory created by clone_repository()."""
-    if path and os.path.isdir(path) and path.startswith(tempfile.gettempdir()):
-        shutil.rmtree(path, ignore_errors=True)
+    if not path or not os.path.isdir(path):
+        return
+    real_tmp = os.path.realpath(tempfile.gettempdir())
+    real_path = os.path.realpath(path)
+    if real_path.startswith(real_tmp + os.sep):
+        shutil.rmtree(real_path, ignore_errors=True)
 
 
 def post_commit_status(
@@ -133,56 +240,37 @@ def post_commit_status(
     description: str = "",
     context: str = "release-agent/analysis",
 ) -> bool:
-    """Post a commit status check back to GitHub so the agent's decision is
-    visible directly on the commit/PR (and can gate merging via branch
-    protection rules) instead of only being queryable through this API.
-
-    `state` must be one of GitHub's four supported values:
-    "error", "failure", "pending", "success".
-
-    Requires GITHUB_TOKEN to have write access to commit statuses (the
-    classic "repo:status" scope, or "Commit statuses: write" on a
-    fine-grained token).
-    """
-    if not GITHUB_TOKEN:
-        logger.warning(f"No GITHUB_TOKEN configured, cannot post status for {repo}@{sha}")
+    if not settings.github_token:
+        logger.warning(f"No GITHUB_TOKEN configured; skipping status post for {repo}@{sha}")
         return False
 
-    if not repo or not sha:
-        logger.warning("post_commit_status called without repo/sha, skipping")
+    target_repo = normalize_repo(repo)
+    safe_sha = validate_git_ref(sha)
+    if not target_repo or not safe_sha:
+        logger.warning("Invalid repo or SHA for commit status; skipping")
         return False
-
-    url = f"https://api.github.com/repos/{repo}/statuses/{sha}"
-    headers = {
-        "Authorization": f"token {GITHUB_TOKEN}",
-        "Accept": "application/vnd.github+json",
-    }
-    payload = {
-        "state": state,
-        # GitHub silently truncates long descriptions; keep it well under
-        # the ~140 char limit so nothing important gets cut off.
-        "description": description[:140],
-        "context": context,
-    }
 
     try:
-        response = requests.post(url, headers=headers, json=payload, timeout=10)
-        response.raise_for_status()
-        logger.info(f"Posted status '{state}' to {repo}@{sha[:8]}")
+        resp = requests.post(
+            f"https://api.github.com/repos/{target_repo}/statuses/{safe_sha}",
+            headers=_auth_headers(settings.github_token),
+            json={"state": state, "description": description[:140], "context": context},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        logger.info(f"Posted status '{state}' to {target_repo}@{safe_sha[:8]}")
         return True
-    except Exception as e:
-        logger.error(f"Failed to post commit status to {repo}@{sha[:8]}: {e}")
+    except Exception as exc:
+        logger.error(f"Failed to post commit status to {target_repo}@{safe_sha[:8]}: {exc}")
         return False
 
 
-def _get_mock_commit() -> CommitData:
-    """Return mock commit data for demo/testing (no repo configured at all)."""
-    from datetime import datetime
+def get_demo_commit() -> CommitData:
     return CommitData(
         commit_id="a1b2c3d4",
         author="DevOps Agent",
         message="feat: update authentication module with new security patches",
-        timestamp=datetime.now().isoformat(),
+        timestamp=datetime.now(timezone.utc).isoformat(),
         files_changed=[
             "src/auth/login.py",
             "src/auth/middleware.py",
@@ -191,26 +279,20 @@ def _get_mock_commit() -> CommitData:
         ],
         additions=142,
         deletions=38,
+        patches={
+            "src/auth/login.py": "@@ -10,2 +10,3 @@\n def verify_token(tok):\n+    return hmac.compare_digest(tok, expected)\n",
+        },
     )
 
 
-def _get_unreachable_commit(target_repo: str) -> CommitData:
-    """Return a clearly-labeled placeholder when a SPECIFIC repo was
-    requested but could not be reached. Deliberately has no files_changed
-    so it doesn't spuriously trigger risk heuristics (e.g. 'auth' keyword
-    matches) for a commit that was never actually fetched.
-    """
-    from datetime import datetime
+def _unreachable_commit(target_repo: str) -> CommitData:
     return CommitData(
         commit_id="unknown",
         author="unknown",
-        message=(
-            f"Could not fetch commit data for '{target_repo}'. "
-            f"Check that the repo name/branch is correct and, if private, "
-            f"that GITHUB_TOKEN is valid."
-        ),
-        timestamp=datetime.now().isoformat(),
+        message=f"Could not fetch commit data for '{target_repo}'.",
+        timestamp=datetime.now(timezone.utc).isoformat(),
         files_changed=[],
         additions=0,
         deletions=0,
+        patches={},
     )

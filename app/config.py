@@ -1,27 +1,36 @@
 import os
+from dataclasses import dataclass, field
+from typing import List
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# AI Configuration - Supports both Groq and OpenAI
-GROQ_API_KEY = os.getenv("OPENAI_API_KEY", "")  # Groq key (gsk_...) stored in OPENAI_API_KEY
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
-# GitHub Configuration
-GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
-GITHUB_REPO = os.getenv("GITHUB_REPO", "")
+def _parse_bool(val: str) -> bool:
+    return (val or "").strip().lower() in ("1", "true", "yes", "on")
 
-# GitHub webhook HMAC secret (must match the secret configured on the
-# webhook in GitHub's repo settings). Used to verify that incoming
-# /webhook/github requests genuinely came from GitHub.
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 
-# Opt-in to accept unsigned GitHub webhooks (local demo use only).
-# Signature verification FAILS CLOSED by default: with no WEBHOOK_SECRET
-# configured, deliveries are rejected unless this is explicitly enabled.
-ALLOW_UNSIGNED_WEBHOOKS = os.getenv("ALLOW_UNSIGNED_WEBHOOKS", "").lower() in (
-    "1", "true", "yes",
-)
+def _parse_csv(val: str, default: str) -> List[str]:
+    raw = val if val else default
+    return [item.strip() for item in raw.split(",") if item.strip()]
 
-# App Security
-SECRET_KEY = os.getenv("SECRET_KEY", "supersecretkey")
+
+@dataclass
+class Settings:
+    groq_api_key: str = field(default_factory=lambda: os.getenv("GROQ_API_KEY") or os.getenv("OPENAI_API_KEY", ""))
+    groq_model: str = field(default_factory=lambda: os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"))
+    github_token: str = field(default_factory=lambda: os.getenv("GITHUB_TOKEN", ""))
+    github_repo: str = field(default_factory=lambda: os.getenv("GITHUB_REPO", ""))
+    webhook_secret: str = field(default_factory=lambda: os.getenv("WEBHOOK_SECRET", ""))
+    allow_unsigned_webhooks: bool = field(default_factory=lambda: _parse_bool(os.getenv("ALLOW_UNSIGNED_WEBHOOKS", "")))
+    cors_origins: List[str] = field(
+        default_factory=lambda: _parse_csv(os.getenv("CORS_ORIGINS", ""), "http://localhost:3000,http://127.0.0.1:3000")
+    )
+    database_path: str = field(default_factory=lambda: os.getenv("DATABASE_PATH", "release_agent.db"))
+    test_timeout_seconds: int = field(default_factory=lambda: int(os.getenv("TEST_TIMEOUT_SECONDS", "120")))
+    scan_timeout_seconds: int = field(default_factory=lambda: int(os.getenv("SCAN_TIMEOUT_SECONDS", "60")))
+    max_diff_chars: int = field(default_factory=lambda: int(os.getenv("MAX_DIFF_CHARS", "12000")))
+    secret_key: str = field(default_factory=lambda: os.getenv("SECRET_KEY", "change-me-in-production"))
+
+
+settings = Settings()

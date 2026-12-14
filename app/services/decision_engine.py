@@ -1,183 +1,261 @@
-import json
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
+
+from app.config import settings
 from app.models import (
+    CodeReviewFinding,
+    CommitData,
+    PRContext,
     ReleaseAnalysis,
     ReleaseDecision,
-    CommitData,
-    TestResult,
     SecuritySummary,
+    TestResult,
 )
-from app.services.github_service import get_latest_commit, clone_repository, cleanup_repository
-from app.services.test_service import run_tests, _get_simulated_tests
-from app.services.security_service import run_security_scan, _get_simulated_scan
-from app.services.ai_service import get_ai_evaluation
+from app.services.ai_service import evaluate_release
+from app.services.github_service import (
+    cleanup_repository,
+    clone_repository,
+    get_commit_data,
+    get_pr_data,
+)
+from app.services.security_service import get_demo_scan, run_security_scan
+from app.services.static_code_analyzer import analyze_patches, analyze_python_tree
+from app.services.test_service import get_demo_tests, run_tests
+from app.storage import store
 from app.utils.logger import logger
-from app.config import GITHUB_REPO
 
 
-# In-memory storage for decision history
-decision_history: list = []
+def _add_unique(items: List[str], item: str) -> None:
+    if item and item not in items:
+        items.append(item)
 
 
-def _apply_hard_gates(decision_str, risk_score, reasoning, recommendations,
-                      test_results, security_results):
-    """Deterministic boundary gates applied after the LLM evaluation.
+def _apply_hard_gates(
+    decision_str: str,
+    risk_score: float,
+    reasoning: str,
+    recommendations: List[str],
+    test_results: TestResult,
+    security_results: SecuritySummary,
+    code_findings: List[CodeReviewFinding],
+    pr_context: Optional[PRContext] = None,
+) -> Tuple[str, float, str, List[str]]:
+    """Deterministic post-LLM hard gates enforced on every evaluation path.
 
-    The same hard gates as the rule-based fallback in ai_service, enforced
-    on every path: critical security issues force reject, and zero or
-    failed tests force at least hold. The LLM keeps its reasoning and
-    recommendations, but it cannot approve past a hard gate -- including
-    when a crafted commit message or a confident model says otherwise.
-    Risk floors keep the stored score consistent with the verdict bucket
-    (reject >= 0.7, hold >= 0.4), matching the fallback thresholds.
+    Prevents the LLM from approving past hard safety boundaries:
+    - Critical security findings or critical static AST/diff bugs force reject (risk >= 0.7).
+    - Zero tests, failing tests, runner failures, security scan errors, Draft PRs, or
+      pending/failing CI checks force at least hold (risk >= 0.4).
+    - Stricter verdicts (e.g., an LLM reject) are never softened.
     """
-    recommendations = list(recommendations or [])
-    gate_notes = []
+    decision_str = (decision_str or "hold").strip().lower()
+    if decision_str not in {"approve", "hold", "reject"}:
+        decision_str = "hold"
 
+    risk_score = max(0.0, min(1.0, float(risk_score)))
+    recommendations = list(recommendations or [])
+    gate_notes: List[str] = []
+
+    crit_bugs = sum(1 for f in (code_findings or []) if f.severity == "critical")
+
+    # 1. Hard REJECT gates
     if security_results.critical > 0:
         if decision_str != "reject":
             gate_notes.append(
-                f"Hard gate: {security_results.critical} critical security "
-                "issue(s) force reject, overriding the model decision."
+                f"Hard gate: {security_results.critical} critical security issue(s) force reject, "
+                "overriding the model decision."
             )
         decision_str = "reject"
         risk_score = max(risk_score, 0.7)
-        rec = "Fix all critical security vulnerabilities immediately"
-        if rec not in recommendations:
-            recommendations.append(rec)
-    elif test_results.total_tests == 0 or test_results.failed_tests > 0 \
-            or not test_results.passed:
+        _add_unique(recommendations, "Fix all critical security vulnerabilities immediately")
+
+    if crit_bugs > 0:
+        if decision_str != "reject":
+            gate_notes.append(
+                f"Hard gate: {crit_bugs} critical static/AST code bug(s) force reject, "
+                "overriding the model decision."
+            )
+        decision_str = "reject"
+        risk_score = max(risk_score, 0.7)
+        _add_unique(recommendations, f"Fix {crit_bugs} critical syntax/code bug(s) found by static analysis")
+
+    # 2. Hard HOLD gates (never soften an existing reject)
+    hold_triggered = False
+
+    if test_results.total_tests == 0 or test_results.failed_tests > 0 or not test_results.passed:
+        hold_triggered = True
         if decision_str == "approve":
             if test_results.total_tests == 0:
                 gate_notes.append(
-                    "Hard gate: no tests were executed, so the release is "
-                    "held instead of approved."
+                    "Hard gate: no tests were executed, so the release is held instead of approved."
                 )
-                rec = ("No tests were executed for this release -- add test "
-                       "coverage before releasing")
+                _add_unique(
+                    recommendations,
+                    "No tests were executed for this release -- add or fix test execution before releasing",
+                )
+            elif test_results.failed_tests > 0:
+                gate_notes.append(
+                    f"Hard gate: {test_results.failed_tests} failing test(s) mean the release is held instead of approved."
+                )
+                _add_unique(
+                    recommendations,
+                    f"Fix {test_results.failed_tests} failing test(s) before release",
+                )
             else:
                 gate_notes.append(
-                    f"Hard gate: {test_results.failed_tests} failing test(s) "
-                    "mean the release is held instead of approved."
+                    "Hard gate: test suite did not pass (runner error or incomplete run), "
+                    "so the release is held instead of approved."
                 )
-                rec = f"Fix {test_results.failed_tests} failing tests before release"
+                _add_unique(
+                    recommendations,
+                    "Investigate and fix the test runner failure before release",
+                )
             decision_str = "hold"
-            if rec not in recommendations:
-                recommendations.append(rec)
-        if decision_str == "hold":
-            risk_score = max(risk_score, 0.4)
+
+    if security_results.scan_error:
+        hold_triggered = True
+        if decision_str == "approve":
+            gate_notes.append(
+                f"Hard gate: security scan failed ({security_results.scan_error}), "
+                "so the release is held instead of approved."
+            )
+            decision_str = "hold"
+        _add_unique(recommendations, f"Resolve security scan failure: {security_results.scan_error}")
+
+    if pr_context is not None:
+        if pr_context.is_draft:
+            hold_triggered = True
+            if decision_str == "approve":
+                gate_notes.append(
+                    "Hard gate: PR is still marked as Draft, so the release is held instead of approved."
+                )
+                decision_str = "hold"
+            _add_unique(recommendations, "PR is still marked as Draft -- mark ready for review before releasing")
+
+        if pr_context.ci_status in ("pending", "failing"):
+            hold_triggered = True
+            if decision_str == "approve":
+                gate_notes.append(
+                    f"Hard gate: GitHub CI status is {pr_context.ci_status}, "
+                    "so the release is held instead of approved."
+                )
+                decision_str = "hold"
+            if pr_context.ci_status == "pending":
+                _add_unique(
+                    recommendations,
+                    f"Wait for {pr_context.ci_pending_count or 1} pending CI check(s) to finish",
+                )
+            else:
+                _add_unique(
+                    recommendations,
+                    f"Fix {pr_context.ci_failed_count or 1} failing GitHub CI check(s)",
+                )
+
+    if hold_triggered and decision_str == "hold":
+        risk_score = max(risk_score, 0.4)
 
     if gate_notes:
-        reasoning = (reasoning + " " if reasoning else "") + " ".join(gate_notes)
-    return decision_str, risk_score, reasoning, recommendations
+        reasoning = (reasoning.rstrip() + " " if reasoning else "") + " ".join(gate_notes)
+
+    return decision_str, round(risk_score, 2), reasoning, recommendations
 
 
-def analyze_release(repo: str = "", commit_id: str = "", branch: str = "main") -> ReleaseAnalysis:
-    """Run full release analysis pipeline."""
-    logger.info(f"Starting release analysis for repo: {repo or 'default'}, branch: {branch}")
+def analyze_release(
+    repo: str = "",
+    commit_id: str = "",
+    branch: str = "main",
+    pr_number: Optional[int] = None,
+) -> ReleaseAnalysis:
+    """Run full v3.0 release analysis pipeline (commit/PR diff + AST + pytest + Bandit + AI + hard gates)."""
+    target_repo = (repo or settings.github_repo).strip()
+    pr_context: Optional[PRContext] = None
+    commit_data: Optional[CommitData] = None
 
-    # Step 1: Get commit data
-    commit_data = get_latest_commit(repo=repo, branch=branch)
-    if not commit_data:
-        commit_data = CommitData(
-            commit_id="unknown",
-            author="unknown",
-            message="Could not fetch commit data",
-            timestamp=datetime.now().isoformat(),
-        )
+    if target_repo and pr_number:
+        commit_data, pr_context = get_pr_data(target_repo, pr_number)
 
-    logger.info(f"Commit: {commit_data.commit_id} by {commit_data.author}")
+    if commit_data is None:
+        commit_data = get_commit_data(repo=target_repo, branch=branch, commit_id=commit_id)
 
-    # Step 2 & 3: Clone the ACTUAL repo being analyzed and run tests/security
-    # scans against it. Previously these were run with no directory argument,
-    # which silently defaulted to ".", i.e. wherever the FastAPI server
-    # process happened to be running -- the release-agent's OWN code, not
-    # the repo the user asked about. That's why every analysis converged on
-    # roughly the same score regardless of which repo was submitted.
-    target_repo = repo or GITHUB_REPO
-    clone_path = clone_repository(target_repo, branch) if target_repo else None
+    clone_path = clone_repository(target_repo, branch=branch, commit_id=commit_id) if target_repo else None
+    code_findings = analyze_patches(commit_data.patches, commit_data.files_changed)
 
     try:
-        scan_dir = clone_path or "."
         if clone_path:
-            logger.info(f"Running tests & security scan against cloned repo at {clone_path}")
+            code_findings.extend(analyze_python_tree(clone_path))
+            test_results = run_tests(clone_path)
+            security_results = run_security_scan(clone_path)
+        elif not target_repo:
+            logger.warning("Running in demo mode (no repository configured)")
+            test_results = get_demo_tests()
+            security_results = get_demo_scan()
         else:
-            logger.warning(
-                "Could not clone target repo (private/unreachable/no repo specified); "
-                "falling back to simulated results instead of scanning the wrong codebase"
+            logger.error(f"Could not clone requested repo '{target_repo}@{commit_id or branch}'")
+            test_results = TestResult(
+                passed=False,
+                total_tests=0,
+                raw_output=f"Could not clone repository '{target_repo}' (branch '{branch}').",
+                error="clone_failed",
             )
-
-        # Step 2: Run tests
-        test_results = run_tests(scan_dir) if clone_path else _get_simulated_tests()
-        logger.info(f"Tests: {'PASSED' if test_results.passed else 'FAILED'} ({test_results.passed_tests}/{test_results.total_tests})")
-
-        # Step 3: Run security scan
-        security_results = run_security_scan(scan_dir) if clone_path else _get_simulated_scan()
-        logger.info(f"Security: C={security_results.critical} H={security_results.high} M={security_results.medium} L={security_results.low}")
+            security_results = SecuritySummary(
+                scanned_files=0,
+                duration=0.0,
+                scan_error=f"Could not clone repository '{target_repo}' for security scanning.",
+            )
     finally:
         cleanup_repository(clone_path)
 
-    # Step 4: AI evaluation
-    ai_response = get_ai_evaluation(
+    verdict = evaluate_release(
         commit_data=commit_data.model_dump(),
         test_results=test_results.model_dump(),
         security_results=security_results.model_dump(),
+        code_findings=[f.model_dump() for f in code_findings],
+        pr_context=pr_context.model_dump() if pr_context else None,
     )
 
-    # Parse AI response
-    try:
-        ai_result = json.loads(ai_response)
-        decision_str = ai_result.get("decision", "hold").lower()
-        risk_score = float(ai_result.get("risk_score", 0.5))
-        reasoning = ai_result.get("reasoning", "")
-        recommendations = ai_result.get("recommendations", [])
-    except (json.JSONDecodeError, TypeError, ValueError):
-        decision_str = "hold"
-        risk_score = 0.5
-        reasoning = ai_response if isinstance(ai_response, str) else "Unable to parse AI response"
-        recommendations = []
-
-    risk_score = max(0.0, min(1.0, risk_score))
-
-    # Boundary gates: the LLM decision cannot override critical security
-    # issues or zero/failed tests, whatever it returned.
+    # Post-LLM deterministic hard gates: the model cannot override critical
+    # security/AST issues, zero/failing tests, scan errors, Draft PRs, or CI failures.
     decision_str, risk_score, reasoning, recommendations = _apply_hard_gates(
-        decision_str, risk_score, reasoning, recommendations,
-        test_results, security_results,
+        verdict["decision"],
+        verdict["risk_score"],
+        verdict["reasoning"],
+        verdict["recommendations"],
+        test_results,
+        security_results,
+        code_findings,
+        pr_context,
     )
 
-    # Map to enum
     decision_map = {
         "approve": ReleaseDecision.APPROVE,
-        "reject": ReleaseDecision.REJECT,
         "hold": ReleaseDecision.HOLD,
+        "reject": ReleaseDecision.REJECT,
     }
     decision = decision_map.get(decision_str, ReleaseDecision.HOLD)
+    now = datetime.now(timezone.utc).isoformat()
 
-    # Build analysis result
     analysis = ReleaseAnalysis(
         commit_data=commit_data,
+        pr_context=pr_context,
         test_results=test_results,
         security_results=security_results,
+        code_findings=code_findings,
         risk_score=risk_score,
         decision=decision,
         ai_reasoning=reasoning,
-        timestamp=datetime.now().isoformat(),
+        recommendations=recommendations,
+        timestamp=now,
     )
 
-    # Store in history
-    history_entry = {
-        "id": len(decision_history) + 1,
+    store.add_history({
         "commit_id": commit_data.commit_id,
         "author": commit_data.author,
         "message": commit_data.message,
         "decision": decision.value,
-        "risk_score": risk_score,
-        "reasoning": reasoning,
-        "recommendations": recommendations,
+        "risk_score": analysis.risk_score,
+        "reasoning": analysis.ai_reasoning,
+        "recommendations": analysis.recommendations,
         "test_passed": test_results.passed,
-        # Real counts, so the dashboard can rebuild the full result on page
-        # reload from history alone, instead of guessing/hardcoding them.
         "total_tests": test_results.total_tests,
         "passed_tests": test_results.passed_tests,
         "failed_tests": test_results.failed_tests,
@@ -185,41 +263,22 @@ def analyze_release(repo: str = "", commit_id: str = "", branch: str = "main") -
         "security_high": security_results.high,
         "security_medium": security_results.medium,
         "security_low": security_results.low,
+        "scan_error": security_results.scan_error,
+        "code_findings_count": len(code_findings),
+        "pr_number": pr_context.pr_number if pr_context else None,
         "additions": commit_data.additions,
         "deletions": commit_data.deletions,
         "files_changed": commit_data.files_changed,
-        "timestamp": analysis.timestamp,
-    }
-    decision_history.append(history_entry)
+        "timestamp": now,
+    })
 
-    logger.info(f"Decision: {decision.value} (Risk: {risk_score})")
-
+    logger.info(f"Release decision for {target_repo or 'demo'}: {decision.value} (risk={analysis.risk_score})")
     return analysis
 
 
-def get_decision_history() -> list:
-    """Return the decision history."""
-    return list(reversed(decision_history))
+def get_decision_history() -> List[Dict]:
+    return store.get_history()
 
 
-def get_dashboard_stats() -> dict:
-    """Get aggregated stats for the dashboard."""
-    total = len(decision_history)
-    approved = sum(1 for d in decision_history if d["decision"] == "approve")
-    rejected = sum(1 for d in decision_history if d["decision"] == "reject")
-    held = sum(1 for d in decision_history if d["decision"] == "hold")
-
-    avg_risk = (
-        sum(d["risk_score"] for d in decision_history) / total
-        if total > 0
-        else 0.0
-    )
-
-    return {
-        "total_analyses": total,
-        "approved": approved,
-        "rejected": rejected,
-        "held": held,
-        "average_risk_score": round(avg_risk, 2),
-        "latest_decision": decision_history[-1] if decision_history else None,
-    }
+def get_dashboard_stats() -> Dict:
+    return store.get_stats()

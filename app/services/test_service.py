@@ -1,81 +1,84 @@
 import os
+import random
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import venv
-import random
-from app.utils.logger import logger
+from typing import Optional, Tuple
+
+from app.config import settings
 from app.models import TestResult
+from app.utils.logger import logger
+
+_SUMMARY_TOKEN_RE = re.compile(r"\b(\d+)\s+(passed|failed|errors?|skipped|xfailed|xpassed)\b")
+_SUMMARY_LINE_RE = re.compile(
+    r"^\s*=*\s*(?:\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|warnings?|deselected)(?:,\s*)?)+\s+in\s+\d+(?:\.\d+)?s\b.*$",
+    re.IGNORECASE,
+)
 
 
-# Matches the pytest summary line, e.g.:
-#   "3 passed, 1 failed, 2 skipped in 0.42s"
-#   "5 passed in 1.23s"
-_SUMMARY_COUNT_RE = re.compile(r"(\d+)\s+(passed|failed|error|skipped)")
+def parse_pytest_summary(stdout: str) -> Optional[dict]:
+    """Parse pytest counts strictly from pytest's own summary line (bottom-up)."""
+    for line in reversed((stdout or "").splitlines()):
+        if _SUMMARY_LINE_RE.match(line):
+            counts = {"passed": 0, "failed": 0, "error": 0, "skipped": 0, "xfailed": 0, "xpassed": 0}
+            for count_str, label in _SUMMARY_TOKEN_RE.findall(line.lower()):
+                key = "error" if label.startswith("error") else label
+                counts[key] += int(count_str)
+            return counts
+    return None
 
 
-def _build_isolated_env(repo_dir: str):
-    """Create a throwaway virtualenv and install the analyzed repo's own
-    dependencies into it, then install pytest there too.
-
-    This is deliberately NOT done into the release-agent's own environment.
-    Installing an arbitrary third-party repo's dependencies into the host
-    app's environment can silently break the host app itself -- e.g.
-    analyzing a repo that happens to be named "click" and running
-    `pip install -e .` on it will overwrite the real `click` package that
-    uvicorn/other tooling depends on. Keeping this fully isolated avoids
-    that class of bug entirely, at the cost of ~5-30s per analysis to build
-    the venv.
-
-    Returns the path to the isolated python executable, or None if the
-    isolated environment could not be built (caller should fall back to
-    running pytest directly against the host environment).
-    """
+def _build_isolated_env(repo_dir: str) -> Tuple[Optional[str], Optional[str]]:
     venv_dir = tempfile.mkdtemp(prefix="release_agent_venv_")
     try:
         venv.EnvBuilder(with_pip=True).create(venv_dir)
         venv_python = os.path.join(venv_dir, "bin", "python")
         if not os.path.isfile(venv_python):
-            venv_python = os.path.join(venv_dir, "Scripts", "python.exe")  # Windows fallback
+            venv_python = os.path.join(venv_dir, "Scripts", "python.exe")
 
-        subprocess.run(
+        p_install = subprocess.run(
             [venv_python, "-m", "pip", "install", "--quiet", "pytest"],
             capture_output=True, text=True, timeout=120,
         )
+        if p_install.returncode != 0:
+            logger.warning(f"Failed to install pytest in isolated venv: {p_install.stderr[:250]}")
+            shutil.rmtree(venv_dir, ignore_errors=True)
+            return None, None
 
         req_file = os.path.join(repo_dir, "requirements.txt")
         if os.path.isfile(req_file):
-            logger.info(f"Installing target repo dependencies from {req_file} (isolated env)")
-            subprocess.run(
+            r_install = subprocess.run(
                 [venv_python, "-m", "pip", "install", "--quiet", "-r", req_file],
                 capture_output=True, text=True, timeout=180,
             )
-        elif os.path.isfile(os.path.join(repo_dir, "pyproject.toml")) or os.path.isfile(
+            if r_install.returncode != 0:
+                logger.warning(f"requirements.txt install failed: {r_install.stderr[:250]}")
+
+        if os.path.isfile(os.path.join(repo_dir, "pyproject.toml")) or os.path.isfile(
             os.path.join(repo_dir, "setup.py")
         ):
-            logger.info(f"Installing target repo in editable mode from {repo_dir} (isolated env)")
-            subprocess.run(
+            e_install = subprocess.run(
                 [venv_python, "-m", "pip", "install", "--quiet", "-e", repo_dir],
                 capture_output=True, text=True, timeout=180,
             )
+            if e_install.returncode != 0:
+                logger.warning(f"Editable install failed: {e_install.stderr[:250]}")
 
         return venv_dir, venv_python
-    except Exception as e:
-        logger.warning(f"Could not build isolated environment for tests: {e}")
+    except Exception as exc:
+        logger.warning(f"Could not build isolated venv: {exc}")
         shutil.rmtree(venv_dir, ignore_errors=True)
         return None, None
 
 
 def run_tests(test_dir: str = ".") -> TestResult:
-    """Run pytest on the target directory (the ACTUAL repo being analyzed,
-    passed in by the caller -- not the release-agent's own code). Runs in
-    an isolated virtualenv when analyzing a real cloned repo so its
-    dependencies never contaminate the release-agent's own environment."""
+    """Run pytest cleanly against target directory without faking results on errors or timeouts."""
     venv_dir = None
     try:
-        pytest_cmd = ["pytest"]
-
+        pytest_cmd = [sys.executable, "-m", "pytest"]
         if test_dir != ".":
             venv_dir, venv_python = _build_isolated_env(test_dir)
             if venv_python:
@@ -85,91 +88,79 @@ def run_tests(test_dir: str = ".") -> TestResult:
             [*pytest_cmd, test_dir, "--maxfail=5", "--disable-warnings", "-q"],
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=settings.test_timeout_seconds,
         )
+        raw_output = (result.stdout or "") + ("\n" + result.stderr if result.stderr else "")
 
-        raw_output = result.stdout + "\n" + result.stderr
-
-        if "no tests ran" in raw_output.lower() or "collected 0 items" in raw_output.lower():
-            logger.warning(f"No tests were collected in {test_dir}")
+        if result.returncode != 0 and "no module named pytest" in raw_output.lower():
             return TestResult(
-                passed=True,
-                total_tests=0,
-                passed_tests=0,
-                failed_tests=0,
+                passed=False,
+                raw_output="pytest is not installed in the active Python environment.",
+                error="pytest_missing",
+            )
+
+        if result.returncode == 5 or "no tests ran" in raw_output.lower() or "collected 0 items" in raw_output.lower():
+            return TestResult(
+                passed=False,
                 raw_output=(raw_output[:2000] or "No tests found in repository."),
+                error="no_tests_collected",
             )
 
-        if result.returncode in (2, 4) and (
-            "error" in raw_output.lower() or "ImportError" in raw_output or "ModuleNotFoundError" in raw_output
-        ):
-            # Pytest couldn't even collect the tests (e.g. missing
-            # dependency that install step above didn't cover). Report this
-            # honestly as "unable to run tests" rather than a fabricated or
-            # misleading pass/fail count.
-            logger.warning(f"Pytest collection error in {test_dir} (exit code {result.returncode})")
+        if result.returncode in (2, 4):
             return TestResult(
-                passed=True,
-                total_tests=0,
-                passed_tests=0,
-                failed_tests=0,
-                raw_output=("Tests could not be collected (missing dependencies or import errors):\n" + raw_output[:1800]),
+                passed=False,
+                raw_output="Tests could not be collected (import/syntax/config error):\n" + raw_output[:1800],
+                error="collection_error",
             )
 
-        counts = {"passed": 0, "failed": 0, "error": 0, "skipped": 0}
-        for match in _SUMMARY_COUNT_RE.finditer(raw_output):
-            count, label = match.groups()
-            counts[label] = int(count)
-
-        passed_count = counts["passed"]
-        failed_count = counts["failed"] + counts["error"]
-        total = passed_count + failed_count + counts["skipped"]
-
-        if total == 0:
-            # Pytest ran but we couldn't parse a summary line (unexpected
-            # output format / crash) -- don't fabricate a result, surface it.
-            logger.warning(f"Could not parse pytest summary for {test_dir}; exit code {result.returncode}")
+        counts = parse_pytest_summary(result.stdout or "")
+        if counts is None:
             return TestResult(
-                passed=result.returncode == 0,
-                total_tests=0,
-                passed_tests=0,
-                failed_tests=0,
+                passed=(result.returncode == 0),
                 raw_output=raw_output[:2000],
+                error=None if result.returncode == 0 else "unparseable_output",
             )
+
+        passed_count = counts["passed"] + counts["xpassed"]
+        failed_count = counts["failed"] + counts["error"]
+        skipped_count = counts["skipped"] + counts["xfailed"]
+        total = passed_count + failed_count + skipped_count
 
         return TestResult(
-            passed=failed_count == 0,
+            passed=(failed_count == 0 and result.returncode == 0),
             total_tests=total,
             passed_tests=passed_count,
             failed_tests=failed_count,
+            skipped_tests=skipped_count,
             raw_output=raw_output[:2000],
         )
-
-    except FileNotFoundError:
-        logger.warning("Pytest not found, returning simulated test results")
-        return _get_simulated_tests()
     except subprocess.TimeoutExpired:
         logger.error("Test execution timed out")
-        return _get_simulated_tests()
-    except Exception as e:
-        logger.error(f"Test execution error: {e}")
-        return _get_simulated_tests()
+        return TestResult(
+            passed=False,
+            raw_output=f"Test execution timed out after {settings.test_timeout_seconds} seconds.",
+            error="timeout",
+        )
+    except Exception as exc:
+        logger.error(f"Test execution error: {exc}")
+        return TestResult(
+            passed=False,
+            raw_output=f"Test execution failed: {exc}",
+            error="runner_error",
+        )
     finally:
         if venv_dir:
             shutil.rmtree(venv_dir, ignore_errors=True)
 
 
-def _get_simulated_tests() -> TestResult:
-    """Return simulated test results for demo purposes (used only when
-    pytest itself can't be run at all, e.g. it's not installed)."""
-    total = random.randint(15, 30)
-    failed = random.randint(0, 3)
+def get_demo_tests() -> TestResult:
+    total = random.randint(15, 25)
+    failed = random.randint(0, 2)
     passed = total - failed
-
     return TestResult(
-        passed=failed == 0,
+        passed=(failed == 0),
         total_tests=total,
         passed_tests=passed,
         failed_tests=failed,
-        raw_output=f"Simulated: {passed}/{total} tests passed, {failed} failed",
+        raw_output=f"Demo mode: {passed}/{total} tests passed, {failed} failed",
     )
